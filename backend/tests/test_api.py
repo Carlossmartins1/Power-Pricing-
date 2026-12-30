@@ -70,6 +70,15 @@ def test_power_quote_cap_and_monte_carlo(client: TestClient) -> None:
     assert body["kpis"]["imbalance_cost_p95_eur_mwh"] >= body["kpis"]["imbalance_cost_eur_mwh"]
 
 
+def test_oversized_body_is_rejected_before_parsing(client: TestClient) -> None:
+    year_profile = [0.123456789012345 + hour for hour in range(8760)]  # la mayor petición legítima
+    accepted = client.post("/api/v1/price-quote/power", json={"profile": "CUSTOM", "custom_profile": year_profile})
+    assert accepted.status_code == 200
+    oversized = b'{"profile": "CUSTOM", "custom_profile": [' + b"1.0," * 400_000 + b"1.0]}"
+    rejected = client.post("/api/v1/price-quote/power", content=oversized, headers={"Content-Type": "application/json"})
+    assert rejected.status_code == 413
+
+
 def test_invalid_requests_return_422(client: TestClient) -> None:
     negative = client.post("/api/v1/price-quote/power", json={"annual_consumption_mwh": -5})
     assert negative.status_code == 422

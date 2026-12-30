@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import threading
 from datetime import date
 from itertools import product as cartesian
 from pathlib import Path
@@ -10,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from app.core import pricing_engine
 from app.core.config import Settings
 from app.core.pricing_engine import (
     GAS_REGULATED,
@@ -244,6 +247,42 @@ def test_imbalance_cost_parametric_and_monte_carlo(power: PowerPricingEngine) ->
     mc = power.quote(base.model_copy(update={"imbalance_method": ImbalanceMethod.MONTE_CARLO, "monte_carlo_paths": 300})).kpis
     assert mc.imbalance_cost_eur_mwh == pytest.approx(k5.imbalance_cost_eur_mwh, rel=0.05)
     assert mc.imbalance_cost_p95_eur_mwh is not None and mc.imbalance_cost_p95_eur_mwh >= mc.imbalance_cost_eur_mwh
+
+
+def test_monte_carlo_by_blocks_matches_full_path_matrix(power: PowerPricingEngine) -> None:
+    """El cálculo por bloques de horas reproduce la matriz completa de caminos (misma semilla, mismos números)."""
+    request = PowerQuoteRequest(imbalance_method=ImbalanceMethod.MONTE_CARLO, monte_carlo_paths=120, forecast_error_pct=8.0)
+    load = np.random.default_rng(3).uniform(0.5, 2.0, len(power.spot))
+    hourly, p95 = power.imbalance_unit_cost(load, request)
+    rng = np.random.default_rng(request.random_seed)
+    shocks = rng.standard_normal((request.monte_carlo_paths, len(load)))
+    errors = np.empty_like(shocks)
+    errors[:, 0] = shocks[:, 0]
+    phi = pricing_engine.IMBALANCE_ERROR_AUTOCORRELATION
+    for t in range(1, len(load)):
+        errors[:, t] = phi * errors[:, t - 1] + math.sqrt(1.0 - phi**2) * shocks[:, t]
+    errors *= request.forecast_error_pct / 100.0
+    path_cost = np.maximum(errors, 0.0) * (power.imbalance_down - power.spot) + np.maximum(-errors, 0.0) * (power.spot - power.imbalance_up)
+    np.testing.assert_array_equal(hourly, path_cost.mean(axis=0))
+    assert p95 == pytest.approx(float(np.percentile(path_cost @ load / load.sum(), 95)), rel=1e-12)
+
+
+def test_monte_carlo_waits_for_a_free_slot(power: PowerPricingEngine) -> None:
+    request = PowerQuoteRequest(imbalance_method=ImbalanceMethod.MONTE_CARLO, monte_carlo_paths=20)
+    load = np.ones(len(power.spot))
+    slots = pricing_engine._MONTE_CARLO_SLOTS
+    for _ in range(pricing_engine.MONTE_CARLO_MAX_CONCURRENT):
+        assert slots.acquire(blocking=False)
+    worker = threading.Thread(target=power.imbalance_unit_cost, args=(load, request))
+    try:
+        worker.start()
+        worker.join(timeout=0.5)
+        assert worker.is_alive()  # todas las plazas ocupadas: la simulación espera
+    finally:
+        for _ in range(pricing_engine.MONTE_CARLO_MAX_CONCURRENT):
+            slots.release()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
 
 
 def test_asymmetric_imbalance_penalises_evening_profiles(power: PowerPricingEngine) -> None:

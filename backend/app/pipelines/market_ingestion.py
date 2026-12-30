@@ -223,8 +223,20 @@ def gas_season(days: pd.DatetimeIndex) -> np.ndarray:
 # --------------------------------------------------------------------------------------------------
 
 
+class CredentialSafeSession(requests.Session):
+    """`requests` solo retira `Authorization` al redirigir a otro host; aquí también la clave de ESIOS."""
+
+    CREDENTIAL_HEADERS: Final[tuple[str, ...]] = ("x-api-key",)
+
+    def rebuild_auth(self, prepared_request: requests.PreparedRequest, response: requests.Response) -> None:
+        super().rebuild_auth(prepared_request, response)
+        if self.should_strip_auth(response.request.url, prepared_request.url):
+            for header in self.CREDENTIAL_HEADERS:
+                prepared_request.headers.pop(header, None)
+
+
 def build_http_session(max_retries: int, user_agent: str) -> requests.Session:
-    session = requests.Session()
+    session = CredentialSafeSession()
     retry = Retry(
         total=max_retries,
         connect=max_retries,

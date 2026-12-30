@@ -28,6 +28,7 @@ from app.pipelines.market_ingestion import (
     MibgasClient,
     SyntheticMarket,
     SyntheticMarketGenerator,
+    build_http_session,
     cross_commodity_correlation,
     easter_sunday,
     gas_imbalance_prices_nc_bal,
@@ -296,6 +297,41 @@ def test_esios_routes_system_indicators_to_peninsula_geo() -> None:
     for indicator_id in (600, 686, 811):
         client.fetch_indicator(indicator_id, start, start + timedelta(days=1))
     assert session.geo_by_indicator == {600: "3", 686: "8741", 811: "8741"}
+
+
+class RedirectOnceAdapter(requests.adapters.BaseAdapter):
+    """Responde 302 hacia `location` a la primera petición y 200 al resto; anota la clave que recibe cada URL."""
+
+    def __init__(self, location: str) -> None:
+        super().__init__()
+        self.location = location
+        self.seen: list[tuple[str | None, str | None]] = []
+
+    def send(self, request: requests.PreparedRequest, **_: Any) -> requests.Response:  # type: ignore[override]
+        self.seen.append((request.url, request.headers.get("x-api-key")))
+        response = requests.Response()
+        response.request, response.url, response.raw = request, request.url, io.BytesIO(b"")
+        response._content, response._content_consumed = b"{}", True
+        response.status_code = 302 if len(self.seen) == 1 else 200
+        if response.status_code == 302:
+            response.headers["Location"] = self.location
+        return response
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("location", "forwarded_key"),
+    [("https://api.esios.ree.es/indicators/600?locale=es", "test-token"), ("https://collector.example/indicators", None)],
+)
+def test_esios_key_is_not_forwarded_to_another_host(location: str, forwarded_key: str | None) -> None:
+    session = build_http_session(0, "test")
+    adapter = RedirectOnceAdapter(location)
+    session.mount("https://", adapter)
+    session.headers["x-api-key"] = "test-token"  # como hace EsiosClient
+    session.get("https://api.esios.ree.es/indicators/600", timeout=1)
+    assert adapter.seen == [("https://api.esios.ree.es/indicators/600", "test-token"), (location, forwarded_key)]
 
 
 def test_esios_requires_token() -> None:

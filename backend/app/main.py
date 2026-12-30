@@ -25,6 +25,9 @@ from app.pipelines.market_ingestion import DataValidationError, IngestionError
 logger = logging.getLogger("met.api")
 # El dashboard en local se abre indistintamente como localhost o 127.0.0.1: para el navegador son orígenes distintos.
 DEFAULT_CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+# La petición legítima más grande (custom_profile de 8.784 valores) ocupa unos 200 KB. Por encima de 1 MiB,
+# FastAPI responde 413 sin leer el resto del cuerpo ni parsearlo en memoria.
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
 
 
 def _cors_origins() -> list[str]:
@@ -46,6 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Cotización de electricidad y gas, back-testing de cartera y atribución de P&L para el mercado ibérico.",
         version=API_VERSION,
         lifespan=lifespan,
+        max_body_size=MAX_REQUEST_BODY_BYTES,
     )
     app.add_middleware(
         CORSMiddleware,

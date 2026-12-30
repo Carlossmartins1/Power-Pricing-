@@ -35,6 +35,7 @@ Convenciones
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -99,6 +100,11 @@ __all__ = [
 # E[max(e, 0)] para e ~ N(0, 1): fracción esperada de energía en desvío por cada lado.
 HALF_NORMAL_MEAN: Final[float] = 1.0 / math.sqrt(2.0 * math.pi)
 IMBALANCE_ERROR_AUTOCORRELATION: Final[float] = 0.6
+# Monte Carlo: el coste por camino se calcula por bloques de horas (un mes) y solo corren unas pocas
+# simulaciones a la vez, para que la memoria del proceso no crezca con las peticiones concurrentes.
+MONTE_CARLO_HOURS_PER_BLOCK: Final[int] = 744
+MONTE_CARLO_MAX_CONCURRENT: Final[int] = 4
+_MONTE_CARLO_SLOTS = threading.BoundedSemaphore(MONTE_CARLO_MAX_CONCURRENT)
 
 POWER_REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
     "datetime_utc",
@@ -327,16 +333,23 @@ class PowerPricingEngine:
         rng = np.random.default_rng(request.random_seed)
         n_paths, n_hours = request.monte_carlo_paths, len(load)
         phi = IMBALANCE_ERROR_AUTOCORRELATION
-        shocks = rng.standard_normal((n_paths, n_hours))
-        errors = np.empty_like(shocks)
-        errors[:, 0] = shocks[:, 0]
         innovation = math.sqrt(1.0 - phi**2)
-        for t in range(1, n_hours):
-            errors[:, t] = phi * errors[:, t - 1] + innovation * shocks[:, t]
-        errors *= sigma
-        path_cost = np.maximum(errors, 0.0) * short_spread + np.maximum(-errors, 0.0) * long_spread
-        annual_by_path = path_cost @ load / load.sum()
-        return path_cost.mean(axis=0), float(np.percentile(annual_by_path, 95))
+        with _MONTE_CARLO_SLOTS:
+            # AR(1) sobre la propia matriz de shocks: la columna t aún guarda su shock cuando se reescribe.
+            errors = rng.standard_normal((n_paths, n_hours))
+            for t in range(1, n_hours):
+                errors[:, t] = phi * errors[:, t - 1] + innovation * errors[:, t]
+            errors *= sigma
+            hourly_cost = np.empty(n_hours)
+            annual_by_path = np.zeros(n_paths)
+            for start in range(0, n_hours, MONTE_CARLO_HOURS_PER_BLOCK):
+                block = slice(start, start + MONTE_CARLO_HOURS_PER_BLOCK)
+                e = errors[:, block]
+                path_cost = np.maximum(e, 0.0) * short_spread[block] + np.maximum(-e, 0.0) * long_spread[block]
+                hourly_cost[block] = path_cost.mean(axis=0)
+                annual_by_path += path_cost @ load[block]
+        annual_by_path /= load.sum()
+        return hourly_cost, float(np.percentile(annual_by_path, 95))
 
     def volatility_premium(self, load: np.ndarray, risk_aversion: float) -> float:
         """Prima por volatilidad: fracción de la dispersión P95-P50 del coste diario ponderado por el perfil."""
