@@ -25,6 +25,9 @@ frontend/next-env.d.ts
 frontend/*.tsbuildinfo
 frontend/.env.local
 
+# Capturas y resultados locales (no se publican)
+RESULTADOS/
+
 # Cobertura, logs y temporales
 .coverage
 htmlcov/
